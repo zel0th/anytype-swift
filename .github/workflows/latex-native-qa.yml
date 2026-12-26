@@ -1,0 +1,222 @@
+name: LaTeX native iPhone and iPad QA
+
+on:
+  push:
+    branches: [codex/latex-native-qa]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: latex-native-qa
+  cancel-in-progress: false
+
+jobs:
+  native:
+    if: github.repository == 'zel0th/anytype-swift' && github.ref == 'refs/heads/codex/latex-native-qa'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      CANDIDATE: 40040475dec7bf6b7b1a7a07cdcf1bb43e26cbce
+      CANDIDATE_TREE: a375b65532c43948aceba48beb4be040b562d1af
+      HEART_TAG: v0.51.17-nightly.20261217.1
+      HEART_SHA256: 3c844fa0b5ee87401a3fd4c29e80aa2c4a3f596ebdd25c993c8a38affd02b45b
+      DEVELOPER_DIR: /Applications/Xcode_26.1.1.app/Contents/Developer
+      NSUnbufferedIO: 'YES'
+    steps:
+      - name: Checkout QA-only branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify unchanged publication candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = "$CANDIDATE_TREE"
+          expected="$(printf '%s\n' '.github/workflows/latex-native-qa.yml' 'AnytypeTests/Latex/LatexEditorNativeQATests.swift' | LC_ALL=C sort)"
+          actual="$(git diff --name-only "$CANDIDATE" HEAD | LC_ALL=C sort)"
+          test "$actual" = "$expected"
+          test "$(sed -n 's/^MIDDLE_VERSION=//p' Libraryfile)" = "$HEART_TAG"
+          test "$(uname -m)" = arm64
+
+      - name: Validate Xcode, install pinned runtime if absent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version | tee "$RUNNER_TEMP/latex-xcode-version.txt"
+          grep -qx 'Xcode 26.1.1' "$RUNNER_TEMP/latex-xcode-version.txt"
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "26.1"
+          mkdir -p "$RUNNER_TEMP/latex-qa"
+          cp "$RUNNER_TEMP/latex-xcode-version.txt" "$RUNNER_TEMP/latex-qa/"
+          if ! xcrun simctl list runtimes available -j | python3 -c 'import json,sys; assert any(x.get("identifier")=="com.apple.CoreSimulator.SimRuntime.iOS-26-1" and x.get("isAvailable") for x in json.load(sys.stdin)["runtimes"])'; then
+            xcodebuild -downloadPlatform iOS
+          fi
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/latex-qa/devices.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          folder=Path(os.environ["RUNNER_TEMP"])/"latex-qa"
+          devices=json.loads((folder/"devices.json").read_text())["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-1"]
+          selected={}
+          for kind in ("iPhone","iPad"):
+              available=[x for x in devices if x.get("isAvailable") and x["name"].startswith(kind)]
+              assert available, f"Missing required {kind} iOS 26.1 simulator"
+              selected[kind]={"name":available[0]["name"],"udid":available[0]["udid"]}
+          assert selected["iPhone"]["udid"] != selected["iPad"]["udid"]
+          (folder/"selected-devices.json").write_text(json.dumps(selected,indent=2))
+          print(json.dumps(selected,indent=2))
+          with open(os.environ["GITHUB_ENV"],"a") as out:
+              for kind,device in selected.items():
+                  out.write(f"{kind.upper()}_UDID={device['udid']}\n")
+          PY
+
+      - name: Install exact publicly released Heart framework
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/heart-ios.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "https://github.com/anyproto/anytype-heart/releases/download/$HEART_TAG/ios_framework_$HEART_TAG.tar.gz"
+          printf '%s  %s\n' "$HEART_SHA256" "$archive" | shasum -a 256 -c -
+          mkdir -p Dependencies/Middleware
+          tar -xzf "$archive" -C Dependencies/Middleware
+          test -f Dependencies/Middleware/Lib.xcframework/ios-arm64-simulator/Lib.framework/Lib
+          test -f Dependencies/Middleware/protobuf/protos/service.proto
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          p=Path("Dependencies/Middleware/Lib.xcframework/Info.plist")
+          x=plistlib.loads(p.read_bytes())
+          assert any(y["SupportedPlatform"]=="ios" and y.get("SupportedPlatformVariant")=="simulator" and "arm64" in y["SupportedArchitectures"] for y in x["AvailableLibraries"])
+          PY
+
+      - name: Pinned code generators and reproducibility checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/sourcery.zip" 'https://github.com/krzysztofzablocki/Sourcery/releases/download/2.2.6/sourcery-2.2.6.zip'
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/swiftgen.zip" 'https://github.com/mgolovko/SwiftGen/releases/download/6.6.4-alpha.0/swiftgen-6.6.4-alpha.0-macos.zip'
+          printf '%s  %s\n' 'af0d1ce611cf906e0b40a71d25bca4e6a8c11265ea832272b5b61e5d949eb8e6' "$RUNNER_TEMP/sourcery.zip" | shasum -a 256 -c -
+          printf '%s  %s\n' '43e93406a179f96147fb9b8a4662be9afde0eababb91b7dc704caa5d909a66d9' "$RUNNER_TEMP/swiftgen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/sourcery.zip" -d "$RUNNER_TEMP/sourcery"
+          unzip -q "$RUNNER_TEMP/swiftgen.zip" -d "$RUNNER_TEMP/swiftgen"
+          cp -R "$RUNNER_TEMP/sourcery/bin/." build/
+          cp -R "$RUNNER_TEMP/swiftgen/bin/." build/
+          chmod +x build/sourcery build/swiftgen
+          build/sourcery --version
+          build/swiftgen --version
+          make generate 2>&1 | tee "$RUNNER_TEMP/latex-qa/generate.log"
+          git diff --exit-code
+
+      - name: Resolve locked public Swift dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -list -project Anytype.xcodeproj -onlyUsePackageVersionsFromResolvedFile -clonedSourcePackagesDirPath "$RUNNER_TEMP/swift-packages" -skipPackagePluginValidation -skipMacroValidation | tee "$RUNNER_TEMP/latex-qa/schemes.log"
+          xcodebuild -resolvePackageDependencies -project Anytype.xcodeproj -scheme Anytype -onlyUsePackageVersionsFromResolvedFile -clonedSourcePackagesDirPath "$RUNNER_TEMP/swift-packages" 2>&1 | tee "$RUNNER_TEMP/latex-qa/resolve.log"
+          git diff --exit-code
+
+      - name: Build exact app and host tests for ARM64 simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild build-for-testing -project Anytype.xcodeproj -scheme Anytype -configuration Debug \
+            -destination "id=$IPHONE_UDID" -derivedDataPath "$RUNNER_TEMP/latex-derived" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/swift-packages" -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
+            -only-testing:AnytypeTests/LatexBlockRenderTests -only-testing:AnytypeTests/LatexEditorNativeQATests \
+            2>&1 | tee "$RUNNER_TEMP/latex-qa/build.log"
+          app="$RUNNER_TEMP/latex-derived/Build/Products/Debug-iphonesimulator/Anytype.app"
+          test -f "$app/KaTeX.bundle/index.html"
+          test "$(find "$app/KaTeX.bundle/fonts" -name '*.woff2' | wc -l | tr -d ' ')" = 20
+
+      - name: Run actual tests on iPhone and iPad serially
+        shell: bash
+        run: |
+          set -u
+          status=0
+          for kind in iphone ipad; do
+            if [[ "$kind" == iphone ]]; then device="$IPHONE_UDID"; else device="$IPAD_UDID"; fi
+            result="$RUNNER_TEMP/latex-qa/$kind.xcresult"
+            (set -euo pipefail
+              xcrun simctl shutdown "$device" 2>/dev/null || true
+              xcrun simctl erase "$device"
+              xcrun simctl boot "$device"
+              xcrun simctl bootstatus "$device" -b
+              xcodebuild test-without-building -project Anytype.xcodeproj -scheme Anytype -configuration Debug \
+                -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/latex-derived" \
+                -clonedSourcePackagesDirPath "$RUNNER_TEMP/swift-packages" -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+                -skipPackagePluginValidation -skipMacroValidation -parallel-testing-enabled NO \
+                -resultBundlePath "$result" \
+                -only-testing:AnytypeTests/LatexBlockRenderTests -only-testing:AnytypeTests/LatexEditorNativeQATests \
+                CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
+                2>&1 | tee "$RUNNER_TEMP/latex-qa/$kind-test.log"
+            ) || status=1
+            if [[ -d "$result" ]]; then
+              xcrun xcresulttool get test-results summary --path "$result" > "$RUNNER_TEMP/latex-qa/$kind-summary.json" || status=1
+              xcrun xcresulttool get test-results tests --path "$result" > "$RUNNER_TEMP/latex-qa/$kind-results.json" || status=1
+            else
+              status=1
+            fi
+            xcrun simctl shutdown "$device" || true
+          done
+          exit "$status"
+
+      - name: Independently verify expected test methods passed on both simulators
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"latex-qa"
+          expected={
+              "LatexBlockRenderTests":{
+                  "testBuilderPreservesFormulaWithoutTreatingItAsURL",
+                  "testOtherEmbedKeepsURL",
+                  "testInputBounds",
+                  "testPackagedRendererProducesMathML",
+                  "testPackagedRendererRejectsMalformedInput",
+                  "testPackagedRendererDoesNotCreateLinks"
+              },
+              "LatexEditorNativeQATests":{"testExistingEditorBlockRenderReopenAndUpdate"}
+          }
+          for kind in ("iphone","ipad"):
+              summary=json.loads((root/f"{kind}-summary.json").read_text())
+              tests=json.loads((root/f"{kind}-results.json").read_text())
+              assert summary["failedTests"]==0 and summary.get("skippedTests",0)==0
+              assert summary["passedTests"]==sum(map(len,expected.values())), summary
+              found={name:set() for name in expected}
+              def visit(node, cls=None):
+                  if isinstance(node, dict):
+                      label=node.get("name","").split(".")[-1]
+                      if label in expected:
+                          cls=label
+                      if cls:
+                          for test in expected[cls]:
+                              if label in (test,test+"()"):
+                                  assert node.get("result")=="Passed", node
+                                  found[cls].add(test)
+                      for value in node.values():
+                          visit(value,cls)
+                  elif isinstance(node,list):
+                      for item in node: visit(item,cls)
+              visit(tests)
+              assert found==expected, f"{kind}: {found}"
+              print(f"PASS {kind}: six renderer tests and one actual editor fixture, all seven executed and passed.")
+          PY
+
+      - name: Upload native result bundles, logs and synthetic screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: latex-native-qa-${{ github.run_id }}
+          path: ${{ runner.temp }}/latex-qa/
+          if-no-files-found: warn
+          retention-days: 7
